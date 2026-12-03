@@ -116,6 +116,17 @@ target-dump -f <comma_seperated_functions> <path_to_target>
 
 Futhermore, the tool can apply certain compression algorithms to the dump, to create small archives of the output.
 
+Use `--complete-pairs` to export one (target, plugin) pair at a time with all-or-nothing semantics. A pair is only
+recorded in `OUT/target-dump.state.json` under `completed_pairs` (each entry is `[target absolute path, plugin full
+name]`) when the plugin reached the end of its record stream and every sink file was closed successfully; a plugin that
+ends normally without records is still recorded. Pairs interrupted by an error or by `--limit` are not completed and
+their partial records are discarded, so resuming re-exports them from scratch. When `--cache-dir` is provided, plugin
+caches are reused across output directories only after the corresponding pair completed successfully.
+
+```bash
+target-dump --complete-pairs -f walkfs -o OUT TARGET
+```
+
 More information on how to use `target-dump` is found in [the documentation](https://docs.dissect.tools/en/latest/tools/target-dump.html).
 
 ### target-dd
