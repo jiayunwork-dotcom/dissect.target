@@ -97,6 +97,9 @@ class Target:
         self._errors = []
         self._applied = False
 
+        # Optional, fixed coverage declaration of this target (e.g. parsed from .dissect-coverage.json)
+        self.coverage = None
+
         # We do not want to look for config files at the Target path if it is actually a child Target.
         config_paths = [Path.cwd(), Path.home()]
         if not isinstance(path, TargetPath):

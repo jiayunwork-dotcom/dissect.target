@@ -72,6 +72,15 @@ FileModifiedRecord = TargetRecordDescriptor(
     "differential/file/modified",
     [*FILE_DIFF_RECORD_FIELDS, ("bytes[]", "diff")],
 )
+FileUnobservedRecord = TargetRecordDescriptor(
+    "differential/file/unobserved",
+    [
+        ("string", "path"),
+        ("string", "src_target"),
+        ("string", "dst_target"),
+        ("string", "missing_on"),
+    ],
+)
 
 RecordCreatedRecord = TargetRecordDescriptor("differential/record/created", RECORD_DIFF_RECORD_FIELDS)
 RecordDeletedRecord = TargetRecordDescriptor("differential/record/deleted", RECORD_DIFF_RECORD_FIELDS)
@@ -99,6 +108,9 @@ class DirectoryDifferential:
     created: list[FilesystemEntry] = dataclasses.field(default_factory=list)
     modified: list[DifferentialEntry] = dataclasses.field(default_factory=list)
     deleted: list[FilesystemEntry] = dataclasses.field(default_factory=list)
+    # Tuples of (absolute path, side) for entries whose absence could not be confirmed as an actual deletion or
+    # creation because that side of the comparison is not fully observed at the entry's path.
+    unobserved: list[tuple[str, str]] = dataclasses.field(default_factory=list)
 
 
 def likely_unchanged(src: fsutil.stat_result, dst: fsutil.stat_result) -> bool:
@@ -150,45 +162,83 @@ class TargetComparison:
         self.deep = deep
         self.file_limit = file_limit
 
+    def _confirm_missing(self, target: Target, path: str) -> bool:
+        """Return whether the absence of ``path`` on ``target`` can be confirmed as an actual deletion.
+
+        Targets without a coverage declaration keep their historical behavior and always confirm a missing path.
+        Targets with a declaration only confirm a missing path when the deepest matching declaration marks the
+        path as fully collected.
+        """
+        coverage = target.coverage
+        if coverage is None:
+            return True
+        return coverage.fully_observed(path)
+
     def scandir(self, path: str) -> DirectoryDifferential:
         """Scan a given directory for files that have been unchanged, modified, created or deleted from one target to
-        the next. Add these results (as well as subdirectories) to a DirectoryDifferential object."""
+        the next. Add these results (as well as subdirectories) to a DirectoryDifferential object.
+
+        Entries that are absent on one side while that side cannot confirm the absence (based on its coverage
+        declaration) are added to the ``unobserved`` list of the returned differential as
+        ``(absolute path, "src" | "dst")`` tuples instead of being reported as created or deleted.
+        """
         unchanged = []
         modified = []
+        created = []
+        deleted = []
+        unobserved = []
+
         exists_as_directory_src = self.src_target.fs.exists(path) and self.src_target.fs.get(path).is_dir()
         exists_as_directory_dst = self.dst_target.fs.exists(path) and self.dst_target.fs.get(path).is_dir()
 
-        # TODO: Adjust the following code to deal more efficiently with DirEntry instead of FilesystemEntry
-        if not (exists_as_directory_src and exists_as_directory_dst):
-            if exists_as_directory_src:
-                # Path only exists on src target, hence all entries can be considered 'deleted'
-                entries = [entry.get() for entry in self.src_target.fs.scandir(path)]
-                return DirectoryDifferential(path, deleted=entries)
-            if exists_as_directory_dst:
-                # Path only exists on dst target, hence all entries can be considered 'created'
-                entries = [entry.get() for entry in self.dst_target.fs.scandir(path)]
-                return DirectoryDifferential(path, created=entries)
+        if not (exists_as_directory_src or exists_as_directory_dst):
             raise ValueError(f"{path} is not a directory on either the source or destination target!")
 
-        src_target_entries = [entry.get() for entry in self.src_target.fs.scandir(path)]
-        src_target_children_paths = {entry.path for entry in src_target_entries}
+        # TODO: Adjust the following code to deal more efficiently with DirEntry instead of FilesystemEntry
+        src_target_entries = (
+            [entry.get() for entry in self.src_target.fs.scandir(path)] if exists_as_directory_src else []
+        )
+        dst_target_entries = (
+            [entry.get() for entry in self.dst_target.fs.scandir(path)] if exists_as_directory_dst else []
+        )
 
-        dst_target_entries = [entry.get() for entry in self.dst_target.fs.scandir(path)]
-        dst_target_children_paths = {entry.path for entry in dst_target_entries}
+        src_target_children = {entry.path: entry for entry in src_target_entries}
+        dst_target_children = {entry.path: entry for entry in dst_target_entries}
 
-        paths_only_on_src_target = src_target_children_paths - dst_target_children_paths
-        paths_only_on_dst_target = dst_target_children_paths - src_target_children_paths
+        paths_only_on_src_target = src_target_children.keys() - dst_target_children.keys()
+        paths_only_on_dst_target = dst_target_children.keys() - src_target_children.keys()
 
-        deleted = [entry for entry in src_target_entries if entry.path in paths_only_on_src_target]
-        created = [entry for entry in dst_target_entries if entry.path in paths_only_on_dst_target]
-
-        paths_on_both = src_target_children_paths.intersection(dst_target_children_paths)
-        entry_pairs = []
-
-        for dst_entry in dst_target_entries:
-            if dst_entry.path not in paths_on_both:
+        # Iterate the directory listings in their native ordering so the resulting created/deleted lists keep a
+        # stable, listing-based order.
+        for entry in src_target_entries:
+            entry_path = entry.path
+            if entry_path not in paths_only_on_src_target:
                 continue
-            src_entry = next((entry for entry in src_target_entries if entry.path == dst_entry.path), None)
+
+            # The entry only exists on the source target. It is only genuinely deleted when the destination
+            # target can confirm that the path was fully collected.
+            if self._confirm_missing(self.dst_target, entry_path):
+                deleted.append(entry)
+            else:
+                unobserved.append((entry_path, "dst"))
+
+        for entry in dst_target_entries:
+            entry_path = entry.path
+            if entry_path not in paths_only_on_dst_target:
+                continue
+
+            # The entry only exists on the destination target. It is only genuinely created when the source
+            # target can confirm that the path was fully collected.
+            if self._confirm_missing(self.src_target, entry_path):
+                created.append(entry)
+            else:
+                unobserved.append((entry_path, "src"))
+
+        entry_pairs = []
+        for dst_entry in dst_target_entries:
+            if dst_entry.path not in src_target_children:
+                continue
+            src_entry = src_target_children[dst_entry.path]
             entry_pairs.append((src_entry, dst_entry))
 
         for entry_pair in entry_pairs:
@@ -216,9 +266,15 @@ class TargetComparison:
 
             if src_target_notfound or dst_target_notfound:
                 if src_target_notfound and not dst_target_notfound:
-                    created.append(dst_entry)
+                    if self._confirm_missing(self.src_target, entry_path):
+                        created.append(dst_entry)
+                    else:
+                        unobserved.append((entry_path, "src"))
                 elif dst_target_notfound and not src_target_notfound:
-                    deleted.append(src_entry)
+                    if self._confirm_missing(self.dst_target, entry_path):
+                        deleted.append(src_entry)
+                    else:
+                        unobserved.append((entry_path, "dst"))
                 else:
                     # Not found on both
                     unchanged.append(src_entry)
@@ -279,7 +335,7 @@ class TargetComparison:
                     unchanged.append(src_entry)
                     break
 
-        return DirectoryDifferential(path, unchanged, created, modified, deleted)
+        return DirectoryDifferential(path, unchanged, created, modified, deleted, unobserved)
 
     def walkdir(
         self,
@@ -287,17 +343,27 @@ class TargetComparison:
         exclude: list[str] | str | None = None,
         already_iterated: list[str] | None = None,
     ) -> Iterator[DirectoryDifferential]:
-        """Recursively iterate directories and yield DirectoryDifferentials."""
+        """Recursively iterate directories and yield DirectoryDifferentials.
+
+        Directories that are only present on one side are still descended into when the other side cannot confirm
+        their absence: their children may fall inside a more specific, fully collected region of the declaration.
+        Every directory is enumerated at most once per side and every path is reported at most once per target
+        pair, even when ``--include`` paths overlap or are duplicated.
+        """
+        # Normalize the bookkeeping paths so include roots and discovered children compare equal regardless of
+        # whether the include path was given as a relative or an absolute path.
+        normalized_path = fsutil.abspath(path, alt_separator=self.src_target.fs.alt_separator)
+
         if already_iterated is None:
             already_iterated = []
 
-        if path in already_iterated:
+        if normalized_path in already_iterated:
             return
 
         if exclude is not None and not isinstance(exclude, list):
             exclude = [exclude]
 
-        already_iterated.append(path)
+        already_iterated.append(normalized_path)
 
         # Do not scan the given path if it matches any excluded path.
         if exclude and next((pattern for pattern in exclude if fnmatch(path, pattern)), None):
@@ -311,23 +377,38 @@ class TargetComparison:
                 for i, d in enumerate(getattr(diff, t)):
                     if next((pattern for pattern in exclude if fnmatch(d.path, pattern)), None):
                         del getattr(diff, t)[i]
+            diff.unobserved = [
+                (unobserved_path, side)
+                for unobserved_path, side in diff.unobserved
+                if not next((pattern for pattern in exclude if fnmatch(unobserved_path, pattern)), None)
+            ]
         yield diff
 
         subentries = diff.created + diff.unchanged + diff.deleted
-        subdirectories = [entry for entry in subentries if entry.is_dir()]
+        subdirectory_paths = [entry.path for entry in subentries if entry.is_dir()]
+
+        # Directories that are missing on one side but cannot be confirmed as missing on that side are still
+        # descended into, because their children may fall within a more specific, fully collected region.
+        for unobserved_path, _side in diff.unobserved:
+            if self.src_target.fs.is_dir(unobserved_path) or self.dst_target.fs.is_dir(unobserved_path):
+                subdirectory_paths.append(unobserved_path)
+
         # Check if the scandir lead to the discovery of new directories that we have to scan for differentials
         # Directories are always in 'unchanged'
-        for subdirectory in subdirectories:
-            if subdirectory in already_iterated:
+        for subdirectory_path in subdirectory_paths:
+            normalized_subdirectory_path = fsutil.abspath(
+                subdirectory_path, alt_separator=self.src_target.fs.alt_separator
+            )
+            if normalized_subdirectory_path in already_iterated:
                 continue
 
             # Right-pad with a '/'
-            subdirectory_path = subdirectory.path if subdirectory.path.endswith("/") else subdirectory.path + "/"
+            subdirectory_path_padded = subdirectory_path if subdirectory_path.endswith("/") else subdirectory_path + "/"
             if exclude:
-                match = next((pattern for pattern in exclude if fnmatch(subdirectory_path, pattern)), None)
+                match = next((pattern for pattern in exclude if fnmatch(subdirectory_path_padded, pattern)), None)
                 if match:
                     continue
-            yield from self.walkdir(subdirectory.path, exclude, already_iterated)
+            yield from self.walkdir(subdirectory_path, exclude, already_iterated)
 
     def differentiate_plugin_outputs(
         self, plugin_name: str, plugin_arg_parts: list[str], only_changed: bool = False
@@ -840,8 +921,8 @@ def differentiate_target_filesystems(
     include: list[str] | None = None,
     exclude: list[str] | None = None,
 ) -> Iterator[Record]:
-    """Given a list of targets, compare targets against one another and yield File[Created|Modified|Deleted]Records
-    indicating the differences between them.
+    """Given a list of targets, compare targets against one another and yield File[Created|Modified|Deleted|
+    Unobserved]Records indicating the differences between them.
     """
 
     for target_pair in make_target_pairs(targets, absolute):
@@ -849,10 +930,14 @@ def differentiate_target_filesystems(
         src_target, dst_target = target_pair
         comparison = TargetComparison(src_target, dst_target, deep, limit)
 
-        paths = ["/"] if include is None else include
+        # Deduplicate overlapping or repeated include paths. A single per-pair set of iterated directories is
+        # shared between all include roots, guaranteeing each directory is enumerated at most once per side and
+        # each path is reported at most once per target pair.
+        paths = ["/"] if include is None else list(dict.fromkeys(include))
+        already_iterated: list[str] = []
 
         for path in paths:
-            for directory_diff in comparison.walkdir(path, exclude=exclude):
+            for directory_diff in comparison.walkdir(path, exclude=exclude, already_iterated=already_iterated):
                 for creation_entry in directory_diff.created:
                     yield FileCreatedRecord(
                         path=creation_entry.path,
@@ -873,6 +958,14 @@ def differentiate_target_filesystems(
                         diff=entry_difference.diff,
                         src_target=src_target.path,
                         dst_target=dst_target.path,
+                    )
+
+                for unobserved_path, missing_on in directory_diff.unobserved:
+                    yield FileUnobservedRecord(
+                        path=unobserved_path,
+                        src_target=src_target.path,
+                        dst_target=dst_target.path,
+                        missing_on=missing_on,
                     )
 
 

@@ -5,11 +5,13 @@ from io import BytesIO
 from typing import TYPE_CHECKING
 
 from dissect.target import filesystem, target
+from dissect.target.exceptions import TargetError
 from dissect.target.filesystems.tar import (
     TarFilesystemDirectoryEntry,
     TarFilesystemEntry,
 )
 from dissect.target.helpers import fsutil, loaderutil
+from dissect.target.helpers.coverage import COVERAGE_FILENAME, Coverage
 from dissect.target.helpers.lazy import import_lazy
 from dissect.target.helpers.logging import get_logger
 from dissect.target.loader import Loader, SubLoader
@@ -92,6 +94,7 @@ class GenericTarSubLoader(TarSubLoader):
     def map(self, target: target.Target) -> None:
         volumes = {}
         windows_found = False
+        coverage_members = []
 
         for member in self.tar.getmembers():
             if member.name == ".":
@@ -112,9 +115,36 @@ class GenericTarSubLoader(TarSubLoader):
             volume = volumes["/"]
             mname = member.name
 
+            if fsutil.normpath(mname).strip("/") == COVERAGE_FILENAME:
+                # Keep track of every declared coverage file at the root of the archive. It is only interpreted
+                # when the (case-sensitive) root filesystem is fully mapped, below.
+                coverage_members.append(member)
+
             entry_cls = TarFilesystemDirectoryEntry if member.isdir() else TarFilesystemEntry
             entry = entry_cls(volume, fsutil.normpath(mname), member)
             volume.map_file_entry(entry.path, entry)
+
+        root_volume = volumes.get("/")
+        if root_volume is not None and root_volume.case_sensitive and coverage_members:
+            # Only a single, regular coverage file is allowed on a case-sensitive root filesystem.
+            if len(coverage_members) > 1:
+                raise TargetError(
+                    f"Multiple {COVERAGE_FILENAME} declarations found in tar target {self.path}: "
+                    f"{sorted(member.name for member in coverage_members)}"
+                )
+
+            coverage_member = coverage_members[0]
+            if not coverage_member.isfile():
+                raise TargetError(f"Invalid {COVERAGE_FILENAME} in tar target {self.path}: expected a regular file")
+
+            coverage_fh = self.tar.extractfile(coverage_member)
+            if coverage_fh is None:
+                raise TargetError(f"Invalid {COVERAGE_FILENAME} in tar target {self.path}: unable to read file")
+
+            target.coverage = Coverage.from_fh(coverage_fh)
+
+            # Fix the declaration and hide the declaration file from the target filesystem.
+            root_volume.root.entries.pop(COVERAGE_FILENAME, None)
 
         for vol_name, vol in volumes.items():
             loaderutil.add_virtual_ntfs_filesystem(
