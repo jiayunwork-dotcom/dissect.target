@@ -14,12 +14,14 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from dissect.target.exceptions import PluginError
 from dissect.target.helpers import docs, keychain
 from dissect.target.helpers.docs import get_docstring
 from dissect.target.loader import LOADERS_BY_SCHEME
 from dissect.target.plugin import (
     OSPlugin,
     Plugin,
+    PluginScope,
     find_functions,
     get_external_module_paths,
     load,
@@ -87,6 +89,18 @@ def configure_generic_arguments(parser: argparse.ArgumentParser) -> None:
         type=Path,
         help="a file or directory containing plugins and extensions",
     )
+    parser.add_argument(
+        "--plugin-lock",
+        type=Path,
+        default=None,
+        metavar="LOCK",
+        help=(
+            "path to a UTF-8 JSON plugin lock file mapping standalone .py plugin filenames "
+            "in the lock file's directory to their SHA-256 digests; only the verified "
+            "external plugins in the lock are loaded and bound to the target(s), and "
+            "DISSECT_PLUGINS and --plugin-path are ignored/rejected"
+        ),
+    )
 
 
 def process_generic_arguments(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
@@ -122,8 +136,22 @@ def process_generic_arguments(parser: argparse.ArgumentParser, args: argparse.Na
     if args.keychain_value:
         keychain.register_wildcard_value(args.keychain_value)
 
-    paths = get_external_module_paths(args.plugin_path or [])
-    load_modules_from_paths(paths)
+    plugin_lock = getattr(args, "plugin_lock", None)
+    if plugin_lock is not None:
+        # A plugin lock is an explicit, reviewed allowlist; mixing it with the
+        # loose --plugin-path loading (or the DISSECT_PLUGINS environment variable,
+        # which is simply not consulted in this branch) would defeat its purpose.
+        if args.plugin_path:
+            parser.error("--plugin-lock cannot be used together with --plugin-path")
+
+        try:
+            args.plugin_scope = PluginScope.from_lock(plugin_lock)
+        except PluginError as e:
+            parser.error(f"failed to load plugin lock {plugin_lock}: {e}")
+    else:
+        args.plugin_scope = None
+        paths = get_external_module_paths(args.plugin_path or [])
+        load_modules_from_paths(paths)
 
 
 def configure_plugin_arguments(parser: argparse.ArgumentParser) -> None:
@@ -155,14 +183,21 @@ def process_plugin_arguments(parser: argparse.ArgumentParser, args: argparse.Nam
         ``True`` if there are multiple output types detected, false otherwise.
     """
 
+    plugin_scope: PluginScope | None = getattr(args, "plugin_scope", None)
+
+    def _find_functions(patterns: str) -> tuple[list[FunctionDescriptor], set[str]]:
+        if plugin_scope is not None:
+            return find_functions(patterns, registry=plugin_scope.registry)
+        return find_functions(patterns)
+
     # Show help for a function or in general
     if "-h" in rest or "--help" in rest:
-        found_functions, _ = find_functions(args.function)
+        found_functions, _ = _find_functions(args.function)
         if not len(found_functions):
             parser.error("function(s) not found, see -l for available plugins")
 
         func = found_functions[0]
-        plugin_class = load(func)
+        plugin_class = plugin_scope.load(func) if plugin_scope is not None else load(func)
         if issubclass(plugin_class, OSPlugin):
             obj = getattr(OSPlugin, func.method_name)
         else:
@@ -180,17 +215,23 @@ def process_plugin_arguments(parser: argparse.ArgumentParser, args: argparse.Nam
     # Show the list of available plugins for the given optional target and optional
     # search pattern, only display plugins that can be applied to ANY targets
     if args.list is not None:
-        list_plugins(args.targets, args.list, getattr(args, "children", False), getattr(args, "json", False))
+        list_plugins(
+            args.targets,
+            args.list,
+            getattr(args, "children", False),
+            getattr(args, "json", False),
+            plugin_scope=plugin_scope,
+        )
         parser.exit(0)
 
     if not args.function:
         parser.error("argument -f/--function is required")
 
-    funcs, invalid_funcs = find_functions(args.function)
+    funcs, invalid_funcs = _find_functions(args.function)
     if any(invalid_funcs):
         parser.error(f"argument -f/--function contains invalid plugin(s): {', '.join(invalid_funcs)}")
 
-    excluded_funcs, invalid_excluded_funcs = find_functions(args.excluded_functions)
+    excluded_funcs, invalid_excluded_funcs = _find_functions(args.excluded_functions)
     if any(invalid_excluded_funcs):
         parser.error(
             f"argument -xf/--excluded-functions contains invalid plugin(s): {', '.join(invalid_excluded_funcs)}",
@@ -216,11 +257,16 @@ def process_plugin_arguments(parser: argparse.ArgumentParser, args: argparse.Nam
 def open_target(args: argparse.Namespace, *, apply: bool = True) -> Target:
     direct: bool = getattr(args, "direct", False) or getattr(args, "direct_sensitive", False)
     child: str | None = getattr(args, "child", None)
+    plugin_scope: PluginScope | None = getattr(args, "plugin_scope", None)
 
     target = (
-        Target.open_direct(args.targets, case_sensitive=getattr(args, "direct_sensitive", False))
+        Target.open_direct(
+            args.targets,
+            case_sensitive=getattr(args, "direct_sensitive", False),
+            plugin_scope=plugin_scope,
+        )
         if direct
-        else Target.open(args.target, apply=apply)
+        else Target.open(args.target, apply=apply, plugin_scope=plugin_scope)
     )
 
     if child:
@@ -241,11 +287,18 @@ def open_targets(args: argparse.Namespace, *, apply: bool = True) -> Iterator[Ta
     direct: bool = getattr(args, "direct", False) or getattr(args, "direct_sensitive", False)
     children: bool = getattr(args, "children", False)
     child: str | None = getattr(args, "child", None)
+    plugin_scope: PluginScope | None = getattr(args, "plugin_scope", None)
 
     targets: Iterable[Target] = (
-        [Target.open_direct(args.targets, case_sensitive=getattr(args, "direct_sensitive", False))]
+        [
+            Target.open_direct(
+                args.targets,
+                case_sensitive=getattr(args, "direct_sensitive", False),
+                plugin_scope=plugin_scope,
+            )
+        ]
         if direct
-        else Target.open_all(args.targets, include_children=children, apply=apply)
+        else Target.open_all(args.targets, include_children=children, apply=apply, plugin_scope=plugin_scope)
     )
 
     for target in targets:
@@ -268,13 +321,17 @@ def list_plugins(
     patterns: str = "",
     include_children: bool = False,
     json: bool = False,
+    plugin_scope: PluginScope | None = None,
 ) -> None:
     functions = None
     if targets:
-        for target in Target.open_all(targets, include_children):
+        for target in Target.open_all(targets, include_children, plugin_scope=plugin_scope):
             functions, _ = find_functions(patterns or "*", target, compatibility=True, show_hidden=True)
     elif patterns:
-        functions, _ = find_functions(patterns, Target(), show_hidden=True)
+        list_target = Target(plugin_scope=plugin_scope) if plugin_scope is not None else Target()
+        functions, _ = find_functions(patterns, list_target, show_hidden=True)
+    elif plugin_scope is not None:
+        functions = plugin_scope.default_functions()
     else:
         functions = _get_default_functions()
 

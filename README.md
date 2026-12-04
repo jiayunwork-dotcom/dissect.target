@@ -49,6 +49,24 @@ target-query -f <FUNCTION_NAME> /example_path/*.vmdk
 Not every target plugin will function on every target, they are OS specific.
 More information on how to use `target-query` is found in [the documentation](https://docs.dissect.tools/en/latest/tools/target-query.html).
 
+#### Restricting external plugins with a plugin lock
+
+When running several cases in one process, each case can be bound to its own reviewed set of
+external plugins via a hash-pinned plugin lock:
+
+```bash
+target-query --plugin-lock /path/to/case/plugin-lock.json -f <FUNCTION_NAME> /example_path/target.vmdk
+```
+
+The lock is a UTF-8 JSON object mapping plain `.py` filenames in the lock's directory to their
+SHA-256 digests (64 lowercase hex characters). All files and digests are verified before any
+locked code runs; `DISSECT_PLUGINS` is ignored and `--plugin-path` cannot be combined with
+`--plugin-lock`. The same scope can be used from the Python API with
+`PluginScope.from_lock(path)` and `Target.open(source, plugin_scope=scope)`.
+
+See [`docs/plugin-locks.md`](docs/plugin-locks.md) for the full lock format, security semantics
+and library/command examples.
+
 ### target-shell
 `target-shell` gives you the ability to access a target using a virtual shell environment. Once a shell is opened
 on a target, type `help` to list the available commands. To see the documentation of each command,

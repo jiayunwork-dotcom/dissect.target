@@ -5,13 +5,21 @@ See ``dissect/target/plugins/general/example.py`` for an example plugin.
 
 from __future__ import annotations
 
+import contextvars
 import fnmatch
 import functools
+import hashlib
+import hmac
 import importlib
 import importlib.util
+import json
 import os
+import re
+import stat
 import sys
 import traceback
+import types
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from itertools import chain, zip_longest
@@ -172,6 +180,17 @@ An exception is made for :class:`FailureDescriptor`, :class:`FunctionDescriptor`
 """
 
 GENERATED = False
+
+# When a :class:`PluginScope` loads its hash-verified plugin files, this context
+# variable points at the scope's private :class:`PluginRegistry`. ``register``
+# routes all descriptors into that registry instead of the global :data:`PLUGINS`,
+# so different scopes (even with identical file/export names) stay isolated.
+_registration_registry: contextvars.ContextVar[PluginRegistry | None] = contextvars.ContextVar(
+    "_registration_registry", default=None
+)
+
+_LOCK_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+"""A valid lock digest: exactly 64 lowercase hexadecimal SHA-256 characters."""
 
 
 def export(*args, **kwargs) -> Callable[..., Any]:
@@ -518,9 +537,13 @@ def register(plugincls: type[Plugin]) -> None:
     if not issubclass(plugincls, Plugin):
         raise TypeError("Not a subclass of Plugin")
 
-    # Register the plugin in the correct tree
-    __plugins__ = PLUGINS.__plugins__
-    __functions__ = PLUGINS.__functions__
+    # Register the plugin in the correct tree.
+    # While a PluginScope loads its verified files, registration is routed into
+    # the scope's private registry via ``_registration_registry``.
+    registry = _registration_registry.get() or PLUGINS
+
+    __plugins__ = registry.__plugins__
+    __functions__ = registry.__functions__
     if issubclass(plugincls, OSPlugin):
         plugin_index = __plugins__.__os__
         function_index = __functions__.__os__
@@ -637,7 +660,7 @@ def register(plugincls: type[Plugin]) -> None:
             if module_parts[-2] != "_os":
                 log.warning("OS plugin modules should be named as <os>/_os.py: %s", module_key)
 
-            obj = PLUGINS.__ostree__
+            obj = registry.__ostree__
             for part in module_parts[:-2]:
                 obj = obj.setdefault(part, {})
 
@@ -659,6 +682,11 @@ def _get_plugins() -> PluginRegistry:
     return PLUGINS
 
 
+def _resolve_registry(registry: PluginRegistry | None) -> PluginRegistry:
+    """Return the given ``registry`` or the global :data:`PLUGINS` registry."""
+    return registry if registry is not None else _get_plugins()
+
+
 def _module_path(cls: type[Plugin] | str) -> str:
     """Returns the module path relative to ``dissect.target.plugins``."""
     if issubclass(cls, Plugin):
@@ -674,6 +702,15 @@ def _module_path(cls: type[Plugin] | str) -> str:
 @functools.lru_cache(256)
 def _os_match(osfilter: type[OSPlugin], module_path: str) -> bool:
     """Check if the a plugin is compatible with the given OS filter."""
+    return _os_match_tree(osfilter, module_path, _get_plugins().__ostree__)
+
+
+def _os_match_tree(osfilter: type[OSPlugin], module_path: str, ostree: _OSTree) -> bool:
+    """Same as :func:`_os_match`, but walk the provided OS tree.
+
+    This is used for :class:`PluginScope` registries, which carry their own
+    (copied) OS tree so scoped lookups never touch the global registry.
+    """
     module_parts = module_path.split(".")
 
     # DefaultOSPlugin is "compatible" with everything, even other `os.*` modules (except `_os`)
@@ -682,7 +719,7 @@ def _os_match(osfilter: type[OSPlugin], module_path: str) -> bool:
 
     os_parts = _module_path(osfilter).split(".")[:-1]
 
-    obj = _get_plugins().__ostree__
+    obj: _OSTree = ostree
     for plugin_part, os_part in zip_longest(module_parts, os_parts):
         if plugin_part not in obj:
             break
@@ -695,7 +732,12 @@ def _os_match(osfilter: type[OSPlugin], module_path: str) -> bool:
     return True
 
 
-def plugins(osfilter: type[OSPlugin] | None = None, *, index: str = "__regular__") -> Iterator[PluginDescriptor]:
+def plugins(
+    osfilter: type[OSPlugin] | None = None,
+    *,
+    index: str = "__regular__",
+    registry: PluginRegistry | None = None,
+) -> Iterator[PluginDescriptor]:
     """Walk the plugin registry and return plugin descriptors.
 
     If ``osfilter`` is specified, only plugins related to the provided OSPlugin, or plugins
@@ -708,21 +750,25 @@ def plugins(osfilter: type[OSPlugin] | None = None, *, index: str = "__regular__
     this is set to return regular plugins. Other possible values are ``__os__`` and ``__child__``.
     These return :class:`OSPlugin` and :class:`ChildTargetPlugin` respectively.
 
+    The ``registry`` parameter can be used to query a :class:`PluginScope`'s private registry instead
+    of the global registry.
+
     Args:
         osfilter: The optional :class:`OSPlugin` to filter the returned plugins on.
         index: The plugin index to return plugins from. Defaults to regular plugins.
+        registry: The optional registry to query. Defaults to the global plugin registry.
 
     Yields:
         Plugin descriptors in the plugin registry based on the given filter criteria.
     """
 
-    plugin_index: dict[str, PluginDescriptor] = getattr(_get_plugins().__plugins__, index, {})
+    plugin_index: dict[str, PluginDescriptor] = getattr(_resolve_registry(registry).__plugins__, index, {})
 
     # This is implemented as a list comprehension for performance reasons!
     yield from (
         descriptor
         for module_path, descriptor in plugin_index.items()
-        if (index != "__os__" and (osfilter is None or _os_match(osfilter, module_path)))
+        if (index != "__os__" and _matches_os(osfilter, module_path, registry))
         or (index == "__os__" and (osfilter is None or osfilter.__module__ == descriptor.module))
     )
 
@@ -737,49 +783,73 @@ def child_plugins() -> Iterator[PluginDescriptor]:
     yield from plugins(index="__child__")
 
 
-def functions(osfilter: type[OSPlugin] | None = None, *, index: str = "__regular__") -> Iterator[FunctionDescriptor]:
+def functions(
+    osfilter: type[OSPlugin] | None = None,
+    *,
+    index: str = "__regular__",
+    registry: PluginRegistry | None = None,
+) -> Iterator[FunctionDescriptor]:
     """Retrieve all function descriptors.
 
     Args:
         osfilter: The optional :class:`OSPlugin` to filter the returned functions on.
         index: The plugin index to return functions from. Defaults to regular functions.
+        registry: The optional registry to query. Defaults to the global plugin registry.
 
     Yields:
         Function descriptors in the plugin registry based on the given filter criteria.
     """
 
-    function_index: dict[str, dict[str, FunctionDescriptor]] = getattr(_get_plugins().__functions__, index, {})
+    function_index: dict[str, dict[str, FunctionDescriptor]] = getattr(
+        _resolve_registry(registry).__functions__, index, {}
+    )
 
     # This is implemented as a list comprehension for performance reasons!
     yield from (
         descriptor
         for function_index in function_index.values()
         for module_path, descriptor in function_index.items()
-        if osfilter is None or _os_match(osfilter, module_path)
+        if osfilter is None or _matches_os(osfilter, module_path, registry)
     )
 
 
+def _matches_os(osfilter: type[OSPlugin] | None, module_path: str, registry: PluginRegistry | None = None) -> bool:
+    """Return whether ``module_path`` matches the ``osfilter`` in the given registry tree."""
+    if osfilter is None:
+        return True
+
+    if registry is None:
+        return _os_match(osfilter, module_path)
+
+    return _os_match_tree(osfilter, module_path, registry.__ostree__)
+
+
 def lookup(
-    function_name: str, osfilter: type[OSPlugin] | None = None, *, index: str = "__regular__"
+    function_name: str,
+    osfilter: type[OSPlugin] | None = None,
+    *,
+    index: str = "__regular__",
+    registry: PluginRegistry | None = None,
 ) -> Iterator[FunctionDescriptor]:
     """Lookup a function descriptor by function name.
 
     Args:
-        func_name: Function name to lookup.
+        function_name: Function name to lookup.
         osfilter: The optional ``OSPlugin`` to filter results with for compatibility.
         index: The plugin index to return plugins from. Defaults to regular functions.
+        registry: The optional registry to query. Defaults to the global plugin registry.
 
     Yields:
         Function descriptors that match the given function name and filter criteria.
     """
 
-    function_index: dict[str, FunctionDescriptor] = getattr(_get_plugins().__functions__, index, {}).get(
+    function_index: dict[str, FunctionDescriptor] = getattr(_resolve_registry(registry).__functions__, index, {}).get(
         function_name, {}
     )
 
     # This is implemented as a list comprehension for performance reasons!
     entries: Iterator[FunctionDescriptor] = (
-        value for key, value in function_index.items() if osfilter is None or _os_match(osfilter, key)
+        value for key, value in function_index.items() if _matches_os(osfilter, key, registry)
     )
 
     yield from sorted(entries, key=lambda desc: desc.module.count("."), reverse=True)
@@ -828,8 +898,15 @@ def failed() -> list[FailureDescriptor]:
 @functools.cache
 def _generate_long_paths(os_filter: type[OSPlugin]) -> dict[str, list[FunctionDescriptor]]:
     """Generate a dictionary of all long paths to their function descriptors for the given functions."""
-    __regular__ = functions(os_filter, index="__regular__")
-    __os__ = functions(os_filter, index="__os__")
+    return _generate_long_paths_registry(os_filter, _get_plugins())
+
+
+def _generate_long_paths_registry(
+    os_filter: type[OSPlugin] | None, registry: PluginRegistry
+) -> dict[str, list[FunctionDescriptor]]:
+    """Same as :func:`_generate_long_paths`, but build the paths from the given ``registry``."""
+    __regular__ = functions(os_filter, index="__regular__", registry=registry)
+    __os__ = functions(os_filter, index="__os__", registry=registry)
 
     paths = {}
     for descriptor in chain(__regular__, __os__):
@@ -848,18 +925,34 @@ def find_functions(
     compatibility: bool = False,
     ignore_load_errors: bool = False,
     show_hidden: bool = False,
+    *,
+    registry: PluginRegistry | None = None,
 ) -> tuple[list[FunctionDescriptor], set[str]]:
     """Finds exported plugin functions that match the target and the patterns.
 
     Given a target, a comma separated list of patterns and an optional compatibility flag,
     this function finds matching plugins, optionally checking compatibility.
 
+    If ``target`` has a bound :class:`PluginScope` (see :meth:`PluginScope.from_lock` and
+    :meth:`Target.open`), discovery is performed against that scope's private registry, which
+    contains the built-in plugins plus only the hash-verified external plugins approved by the
+    scope's lock file. The optional ``registry`` keyword can be used to query an explicit
+    registry instead.
+
     Returns:
         A tuple containing a list of matching function descriptors and a set of invalid patterns.
     """
     found = []
 
-    __functions__ = _get_plugins().__functions__
+    requested_registry = registry
+    if requested_registry is None and target is not None:
+        scope = getattr(target, "plugin_scope", None)
+        if scope is not None:
+            requested_registry = scope.registry
+
+    active_registry = _resolve_registry(requested_registry)
+
+    __functions__ = active_registry.__functions__
 
     regular_functions = __functions__.__regular__
     os_functions = __functions__.__os__
@@ -876,10 +969,24 @@ def find_functions(
         exact_os_match = pattern in os_functions
 
         if exact_match or exact_os_match:
-            matches = list(_filter_exact_match(pattern, os_filter, "__os__" if exact_os_match else "__regular__"))
+            matches = list(
+                _filter_exact_match(
+                    pattern,
+                    os_filter,
+                    "__os__" if exact_os_match else "__regular__",
+                    registry=requested_registry,
+                )
+            )
         else:
             # If we don't have an exact function match, do a slower treematch
-            matches = list(_filter_tree_match(pattern, os_filter, show_hidden=show_hidden))
+            matches = list(
+                _filter_tree_match(
+                    pattern,
+                    os_filter,
+                    show_hidden=show_hidden,
+                    registry=requested_registry,
+                )
+            )
 
         if matches:
             found.extend(matches)
@@ -927,20 +1034,47 @@ def find_functions_by_record_field_type(
         yield from _search(search_types)
 
 
+_REGISTRY_LONG_PATHS: dict[int, dict[str, Any]] = {}
+"""Memoized long-path lookups for non-global registries (keyed by ``id(registry)``).
+
+The cache entry keeps a strong reference to the registry so the ``id`` can not be
+reused while the cache entry is alive.
+"""
+
+
+def _registry_long_paths(
+    registry: PluginRegistry, os_filter: type[OSPlugin] | None
+) -> dict[str, list[FunctionDescriptor]]:
+    cache = _REGISTRY_LONG_PATHS.get(id(registry))
+    if cache is None:
+        cache = {"registry": registry, "paths": {}}
+        _REGISTRY_LONG_PATHS[id(registry)] = cache
+
+    paths = cache["paths"]
+    if os_filter not in paths:
+        paths[os_filter] = _generate_long_paths_registry(os_filter, registry)
+
+    return paths[os_filter]
+
+
 def _filter_exact_match(
     pattern: str,
     os_filter: type[OSPlugin] | None,
     index: str = "__regular__",
+    registry: PluginRegistry | None = None,
 ) -> Iterator[FunctionDescriptor]:
-    descriptors = lookup(pattern, os_filter, index=index)
+    descriptors = lookup(pattern, os_filter, index=index, registry=registry)
     yield from (descriptor for descriptor in descriptors if descriptor.exported)
 
 
 def _filter_tree_match(
-    pattern: str, os_filter: type[OSPlugin] | None, show_hidden: bool = False
+    pattern: str,
+    os_filter: type[OSPlugin] | None,
+    show_hidden: bool = False,
+    registry: PluginRegistry | None = None,
 ) -> Iterator[FunctionDescriptor]:
     """Perform a slow tree match on all ``__regular__`` and ``__os__`` :class:`FunctionDescriptor` instances."""
-    path_lookup = _generate_long_paths(os_filter)
+    path_lookup = _generate_long_paths(os_filter) if registry is None else _registry_long_paths(registry, os_filter)
 
     # Change the treematch pattern into an fnmatch-able pattern to give back all functions from the sub-tree
     # (if there is a subtree).
@@ -973,6 +1107,9 @@ def _filter_compatible(
     compatible = set()
     incompatible = set()
 
+    scope = getattr(target, "plugin_scope", None)
+    load_descriptor = scope.load if scope is not None else load
+
     for descriptor in descriptors:
         if descriptor.qualname in compatible:
             yield descriptor
@@ -982,7 +1119,7 @@ def _filter_compatible(
             continue
 
         try:
-            plugincls = load(descriptor)
+            plugincls = load_descriptor(descriptor)
         except Exception:
             if ignore_load_errors:
                 incompatible.add(descriptor.qualname)
@@ -1105,6 +1242,394 @@ def environment_variable_paths() -> list[Path]:
     plugin_dirs = env_var.split(":") if env_var else []
 
     return [Path(directory) for directory in plugin_dirs]
+
+
+def _copy_plugin_registry(registry: PluginRegistry) -> PluginRegistry:
+    """Create a private copy of ``registry``.
+
+    Descriptor objects are immutable and can be shared, but the lookup dictionaries and the OS
+    tree are copied so registering locked plugins into the copy can never mutate the source
+    (global) registry.
+    """
+    return PluginRegistry(
+        __plugins__=PluginDescriptorLookup(
+            __regular__=dict(registry.__plugins__.__regular__),
+            __os__=dict(registry.__plugins__.__os__),
+            __child__=dict(registry.__plugins__.__child__),
+        ),
+        __functions__=FunctionDescriptorLookup(
+            __regular__={name: dict(entries) for name, entries in registry.__functions__.__regular__.items()},
+            __os__={name: dict(entries) for name, entries in registry.__functions__.__os__.items()},
+            __child__={name: dict(entries) for name, entries in registry.__functions__.__child__.items()},
+        ),
+        __ostree__=_copy_ostree(registry.__ostree__),
+        __failed__=list(registry.__failed__),
+    )
+
+
+def _copy_ostree(tree: _OSTree) -> _OSTree:
+    return {key: _copy_ostree(value) for key, value in tree.items()}
+
+
+class PluginScope:
+    """An isolated, hash-verified set of external plugin files for one forensic case.
+
+    A scope is created with :meth:`from_lock` from a UTF-8 JSON lock file. The lock maps
+    ordinary ``.py`` filenames in the lock file's directory to the lowercase hexadecimal
+    SHA-256 digest of the plugin file's bytes.
+
+    All lock entries and their digests are verified **before** any plugin code is executed.
+    The verified bytes are then executed directly (never re-read from disk), and all resulting
+    plugin descriptors are registered in a private :class:`PluginRegistry` that also contains
+    the built-in plugins. A scope is bound to a :class:`~dissect.target.target.Target` via
+    ``Target.open(source, plugin_scope=scope)``; discovery with :func:`find_functions` and
+    function lookup with :meth:`Target.get_function` then only use that scope's approved
+    external versions.
+
+    Because the loaded modules and classes are kept in memory, replacing or deleting the source
+    files or the lock file after a successful :meth:`from_lock` does not change the scope.
+    Creating a scope never modifies the global plugin registry or any other scope/target.
+
+    Args:
+        lock_path: The path of the lock file this scope was created from.
+        directory: The directory containing the locked plugin files.
+        registry: The private registry containing built-in and locked descriptors.
+        files: Mapping of locked filename to its verified SHA-256 digest.
+        modules: Mapping of the synthetic module names to the executed locked modules.
+    """
+
+    def __init__(
+        self,
+        *,
+        lock_path: Path,
+        directory: Path,
+        registry: PluginRegistry,
+        files: dict[str, str],
+        modules: dict[str, types.ModuleType],
+    ) -> None:
+        self.lock_path = lock_path
+        self.directory = directory
+        self.registry = registry
+        self.files = files
+        self._modules = modules
+
+    @classmethod
+    def from_lock(cls, path: str | Path) -> PluginScope:
+        """Create a :class:`PluginScope` from a plugin lock file.
+
+        The lock file must be a UTF-8 JSON object mapping direct ``.py`` filenames in the same
+        directory as the lock file to 64-character lowercase hexadecimal SHA-256 digests.
+        Path separators, symbolic links and duplicate JSON keys are rejected.
+
+        Every file is read, hashed and compared against its digest first. Only after the entire
+        lock has verified successfully are the verified plugin bytes imported. The loaded
+        plugins are checked for duplicate exports within the scope and for name collisions with
+        built-in plugins.
+
+        Args:
+            path: Path to the JSON lock file.
+
+        Returns:
+            A ready-to-use :class:`PluginScope`.
+
+        Raises:
+            PluginError: If the lock format is invalid, the lock or a plugin file cannot be
+                read, a digest mismatches, a file is a symlink or not a regular file, a locked
+                module fails to import, or an export is duplicated or collides with a built-in.
+
+        Example:
+            Create a lock file ``plugin-lock.json`` next to ``custom_parser.py``::
+
+                {"custom_parser.py": "2f6d8f...64 lowercase hex characters"}
+
+            Then bind the scope to a target::
+
+                from dissect.target.plugin import PluginScope, find_functions
+                from dissect.target.target import Target
+
+                scope = PluginScope.from_lock("/cases/case-1/plugin-lock.json")
+                target = Target.open("/cases/case-1/image.raw", plugin_scope=scope)
+                descriptors, invalid = find_functions("custom_parser", target)
+                _, func = target.get_function("custom_parser")
+                print(func())
+        """
+        lock_path = Path(path)
+
+        try:
+            lock_bytes = lock_path.read_bytes()
+        except OSError as e:
+            raise PluginError(f"Unable to read plugin lock file {lock_path}: {e}") from e
+
+        try:
+            lock_text = lock_bytes.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise PluginError(f"Plugin lock file {lock_path} is not valid UTF-8: {e}") from e
+
+        def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            result: dict[str, Any] = {}
+            for key, value in pairs:
+                if key in result:
+                    raise PluginError(f"Duplicate key {key!r} in plugin lock file {lock_path}")
+                result[key] = value
+            return result
+
+        try:
+            lock = json.loads(lock_text, object_pairs_hook=_reject_duplicate_keys)
+        except PluginError:
+            raise
+        except (json.JSONDecodeError, ValueError) as e:
+            raise PluginError(f"Invalid plugin lock file {lock_path}: {e}") from e
+
+        if not isinstance(lock, dict):
+            raise PluginError(f"Invalid plugin lock file {lock_path}: expected a JSON object")
+
+        lock_directory = lock_path.parent
+
+        # Phase 1: validate the lock entries and verify every file and digest. No plugin code
+        # is executed in this phase.
+        verified_files: list[tuple[str, Path, bytes, str]] = []
+        for filename, digest in lock.items():
+            _validate_lock_entry_name(lock_path, filename)
+
+            if not isinstance(digest, str) or _LOCK_DIGEST_RE.fullmatch(digest) is None:
+                raise PluginError(
+                    f"Invalid SHA-256 digest for locked plugin {filename!r} in {lock_path}: "
+                    "expected 64 lowercase hexadecimal characters"
+                )
+
+            file_path = lock_directory / filename
+
+            try:
+                st = os.lstat(file_path)
+            except OSError as e:
+                raise PluginError(
+                    f"Locked plugin file {filename!r} referenced by {lock_path} cannot be stat'd: {e}"
+                ) from e
+
+            if stat.S_ISLNK(st.st_mode):
+                raise PluginError(f"Locked plugin file {filename!r} in {lock_directory} must not be a symbolic link")
+
+            if not stat.S_ISREG(st.st_mode):
+                raise PluginError(f"Locked plugin file {filename!r} in {lock_directory} is not a regular file")
+
+            try:
+                fd = os.open(file_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC)
+            except OSError as e:
+                raise PluginError(f"Locked plugin file {filename!r} cannot be opened: {e}") from e
+
+            try:
+                try:
+                    fd_stat = os.fstat(fd)
+                except OSError as e:
+                    raise PluginError(f"Locked plugin file {filename!r} cannot be stat'd: {e}") from e
+
+                if not stat.S_ISREG(fd_stat.st_mode):
+                    raise PluginError(f"Locked plugin file {filename!r} is not a regular file")
+
+                try:
+                    data = b""
+                    while True:
+                        chunk = os.read(fd, 1024 * 1024)
+                        if not chunk:
+                            break
+                        data += chunk
+                except OSError as e:
+                    raise PluginError(f"Unable to read locked plugin file {filename!r}: {e}") from e
+            finally:
+                os.close(fd)
+
+            actual_digest = hashlib.sha256(data).hexdigest()
+            if not hmac.compare_digest(actual_digest, digest):
+                raise PluginError(
+                    f"SHA-256 mismatch for locked plugin {filename!r}: "
+                    f"lock declares {digest}, file hashes to {actual_digest}"
+                )
+
+            verified_files.append((filename, file_path, data, digest))
+
+        # Snapshot the built-in registry before loading the locked modules.
+        builtin_registry = _get_plugins()
+        registry = _copy_plugin_registry(builtin_registry)
+
+        scope = cls(
+            lock_path=lock_path,
+            directory=lock_directory,
+            registry=registry,
+            files={filename: digest for filename, _, _, digest in verified_files},
+            modules={},
+        )
+
+        # Phase 2: execute the verified bytes and route registration into this scope's registry.
+        token = _registration_registry.set(registry)
+        try:
+            for filename, file_path, data, _digest in verified_files:
+                module_name = f"_dissect_plugin_lock_{uuid.uuid4().hex}_{_safe_module_stem(filename)}"
+
+                module = types.ModuleType(module_name)
+                module.__file__ = str(file_path)
+                module.__package__ = ""
+                spec = importlib.util.spec_from_loader(module_name, loader=None)
+                if spec is not None:
+                    module.__spec__ = spec
+
+                sys.modules[module_name] = module
+                scope._modules[module_name] = module
+
+                try:
+                    # Compile and execute the exact bytes that were hashed and verified.
+                    # Executing runs the plugin module code, including
+                    # Plugin.__init_subclass__ -> register().
+                    code = compile(data, str(file_path), "exec")
+                    exec(code, module.__dict__)
+                except Exception as e:
+                    # Remove the synthetic modules created for this failed lock attempt so a
+                    # failed scope cannot leave importable locked modules behind.
+                    for loaded_name in scope._modules:
+                        sys.modules.pop(loaded_name, None)
+                    scope._modules.clear()
+                    raise PluginError(
+                        f"Failed to import locked plugin {filename!r} from lock file {lock_path}: {e}"
+                    ) from e
+        finally:
+            _registration_registry.reset(token)
+
+        # Phase 3: enforce the scope uniqueness rules.
+        try:
+            scope._validate_exports(builtin_registry)
+        except Exception:
+            # A rejected lock must not leave its synthetic modules importable.
+            for loaded_name in scope._modules:
+                sys.modules.pop(loaded_name, None)
+            scope._modules.clear()
+            raise
+
+        log.info("Loaded plugin scope from %s with %d locked plugin file(s)", lock_path, len(verified_files))
+        return scope
+
+    def _validate_exports(self, builtin_registry: PluginRegistry) -> None:
+        """Reject duplicate exports within this scope and exports colliding with built-ins."""
+        locked_modules = set(self._modules)
+
+        builtin_names: set[str] = set()
+        for lookup in (
+            builtin_registry.__functions__.__regular__,
+            builtin_registry.__functions__.__os__,
+            builtin_registry.__functions__.__child__,
+        ):
+            builtin_names.update(lookup.keys())
+
+        seen_locked_names: dict[str, str] = {}
+        for index_name in ("__regular__", "__os__", "__child__"):
+            lookup = getattr(self.registry.__functions__, index_name)
+            for function_name, entries in lookup.items():
+                for descriptor in entries.values():
+                    if descriptor.module not in locked_modules:
+                        continue
+
+                    if function_name in builtin_names:
+                        raise PluginError(
+                            f"Locked plugin export {function_name!r} ({descriptor.path}) from {self.lock_path} "
+                            "conflicts with a built-in plugin function of the same name"
+                        )
+
+                    previous_path = seen_locked_names.get(function_name)
+                    if previous_path is not None:
+                        raise PluginError(
+                            f"Duplicate locked plugin export {function_name!r} in {self.lock_path}: "
+                            f"both {previous_path} and {descriptor.path} export it"
+                        )
+
+                    seen_locked_names[function_name] = descriptor.path
+
+    def contains_descriptor(self, descriptor: FunctionDescriptor) -> bool:
+        """Return whether ``descriptor`` is registered in this scope's private registry."""
+        entries = self.registry.__functions__.__regular__.get(descriptor.name, {})
+        if descriptor in entries.values():
+            return True
+
+        entries = self.registry.__functions__.__os__.get(descriptor.name, {})
+        if descriptor in entries.values():
+            return True
+
+        entries = self.registry.__functions__.__child__.get(descriptor.name, {})
+        return descriptor in entries.values()
+
+    def load(self, descriptor: FunctionDescriptor | PluginDescriptor) -> type[Plugin]:
+        """Load the plugin class for ``descriptor`` using this scope's approved modules.
+
+        Locked descriptors resolve to the exact in-memory module that was executed from the
+        verified bytes. Built-in descriptors fall back to the normal import machinery.
+        """
+        module = self._modules.get(descriptor.module)
+        if module is None:
+            return load(descriptor)
+
+        obj: Any = module
+        for part in descriptor.qualname.split("."):
+            obj = getattr(obj, part)
+        return obj
+
+    def find_functions(
+        self,
+        patterns: str,
+        target: Target | None = None,
+        compatibility: bool = False,
+        ignore_load_errors: bool = False,
+        show_hidden: bool = False,
+    ) -> tuple[list[FunctionDescriptor], set[str]]:
+        """Scope-bound wrapper around :func:`find_functions`."""
+        return find_functions(
+            patterns,
+            target=target,
+            compatibility=compatibility,
+            ignore_load_errors=ignore_load_errors,
+            show_hidden=show_hidden,
+            registry=self.registry,
+        )
+
+    def default_functions(self) -> list[FunctionDescriptor]:
+        """Return all exported function descriptors in this scope (built-ins plus locked)."""
+        regular = [
+            descriptor for descriptor in functions(index="__regular__", registry=self.registry) if descriptor.exported
+        ]
+        os_functions = [
+            descriptor for descriptor in functions(index="__os__", registry=self.registry) if descriptor.exported
+        ]
+        return [*regular, *os_functions]
+
+
+def _validate_lock_entry_name(lock_path: Path, filename: Any) -> None:
+    """Validate that a lock key is a safe direct ``.py`` filename in the lock directory."""
+    if not isinstance(filename, str) or not filename:
+        raise PluginError(f"Invalid plugin lock file {lock_path}: lock keys must be non-empty filenames")
+
+    if not filename.endswith(".py"):
+        raise PluginError(
+            f"Invalid lock entry {filename!r} in {lock_path}: keys must be ordinary '.py' filenames in "
+            f"{lock_path.parent}"
+        )
+
+    # Reject both POSIX and Windows path separators, absolute paths, traversal and NUL bytes.
+    if "/" in filename or "\\" in filename or "\x00" in filename:
+        raise PluginError(
+            f"Invalid lock entry {filename!r} in {lock_path}: path separators are not allowed, "
+            "keys must be plain filenames in the lock file's directory"
+        )
+
+    # Defense in depth: Path.name must round-trip to the same direct filename.
+    if Path(filename).name != filename or Path(filename).is_absolute():
+        raise PluginError(
+            f"Invalid lock entry {filename!r} in {lock_path}: keys must be plain filenames without path components"
+        )
+
+
+def _safe_module_stem(filename: str) -> str:
+    """Turn a lock filename into a safe identifier fragment for the synthetic module name."""
+    stem = filename.removesuffix(".py")
+    safe = re.sub(r"[^0-9A-Za-z_]", "_", stem)
+    if not safe or safe[0].isdigit():
+        safe = f"plugin_{safe}"
+    return safe
 
 
 def _save_plugin_import_failure(module: str) -> None:

@@ -69,9 +69,12 @@ class Target:
 
     Args:
         path: The path of a target.
+        plugin_scope: An optional :class:`~dissect.target.plugin.PluginScope` that restricts
+            external plugin discovery and execution for this target to the hash-verified
+            plugins approved by the scope's lock file. Built-in plugins remain available.
     """
 
-    def __init__(self, path: str | Path | None = None):
+    def __init__(self, path: str | Path | None = None, *, plugin_scope: plugin.PluginScope | None = None):
         self.path_scheme = None
         self.path_query = {}
 
@@ -85,6 +88,9 @@ class Target:
 
         self.props: dict[Any, Any] = {}
         self.log = get_target_logger(self)
+
+        # Optional per-target plugin scope (e.g. created from a --plugin-lock file).
+        self.plugin_scope = plugin_scope
 
         self._name = None
         self._plugins: list[plugin.Plugin] = []
@@ -162,7 +168,8 @@ class Target:
         if self._os_plugin:
             funcs = list(self._os_plugin.__functions__)
 
-        for plugin_desc in plugin.plugins(self._os_plugin):
+        registry = self.plugin_scope.registry if self.plugin_scope is not None else None
+        for plugin_desc in plugin.plugins(self._os_plugin, registry=registry):
             funcs.extend(plugin_desc.functions)
 
         result = set(self.__dict__.keys())
@@ -272,7 +279,13 @@ class Target:
         return target_name
 
     @classmethod
-    def open(cls, path: str | Path, *, apply: bool = True) -> Self:
+    def open(
+        cls,
+        path: str | Path,
+        *,
+        apply: bool = True,
+        plugin_scope: plugin.PluginScope | None = None,
+    ) -> Self:
         """Try to find a suitable loader for the given path and load a ``Target`` from it.
 
         Args:
@@ -280,6 +293,10 @@ class Target:
                   If the path is a ``os.PathLike`` object, it will be used as-is.
                   If the path is a string and looks like a URI, it will be parsed as such.
                   If the path is a string and does not like like a URI, it will be treated as a local path.
+            apply: Whether to resolve the target's filesystems and detect its OS immediately.
+            plugin_scope: An optional :class:`~dissect.target.plugin.PluginScope` to bind to this
+                  target, so plugin discovery and execution only use the scope's approved
+                  external plugins.
 
         Returns:
             A Target with a linked :class:`~dissect.target.loader.Loader` object.
@@ -303,28 +320,35 @@ class Target:
             parsed_path = None
         else:
             # No loader found
-            return cls.open_raw(spec)
+            return cls.open_raw(spec, apply=apply, plugin_scope=plugin_scope)
 
         try:
             loader_instance = loader_cls(found_path, parsed_path=parsed_path)
         except Exception as e:
             raise TargetError(f"Failed to initiate {loader_cls.__name__} for target {spec}: {e}") from e
 
-        return cls._load(spec, loader_instance, apply=apply)
+        return cls._load(spec, loader_instance, apply=apply, plugin_scope=plugin_scope)
 
     @classmethod
-    def open_raw(cls, path: str | Path, *, apply: bool = True) -> Self:
+    def open_raw(cls, path: str | Path, *, apply: bool = True, plugin_scope: plugin.PluginScope | None = None) -> Self:
         """Open a Target with the given path using the :class:`~dissect.target.loaders.raw.RawLoader`.
 
         Args:
             path: Path to load the ``Target`` from.
+            apply: Whether to resolve the target's filesystems and detect its OS immediately.
+            plugin_scope: An optional :class:`~dissect.target.plugin.PluginScope` to bind to this target.
         """
         adjusted_path = Path(path) if not isinstance(path, os.PathLike) else path
-        return cls._load(path, loader.RawLoader(adjusted_path), apply=apply)
+        return cls._load(path, loader.RawLoader(adjusted_path), apply=apply, plugin_scope=plugin_scope)
 
     @classmethod
     def open_all(
-        cls, paths: str | Path | list[str | Path], include_children: bool = False, *, apply: bool = True
+        cls,
+        paths: str | Path | list[str | Path],
+        include_children: bool = False,
+        *,
+        apply: bool = True,
+        plugin_scope: plugin.PluginScope | None = None,
     ) -> Iterator[Self]:
         """Yield all targets from one or more paths or directories.
 
@@ -336,6 +360,9 @@ class Target:
                    If the path is a string and looks like a URI, it will be parsed as such.
                    If the path is a string and does not look like a URI, it will be treated as a local path.
             include_children: Whether to recursively open child targets.
+            apply: Whether to resolve the target's filesystems and detect its OS immediately.
+            plugin_scope: An optional :class:`~dissect.target.plugin.PluginScope` to bind to every
+                   opened target. Child targets inherit the scope of their parent.
 
         Raises:
             TargetError: Raised when not a single ``Target`` can be loaded.
@@ -397,7 +424,12 @@ class Target:
                     # For file/dir-like paths it's a Path object
                     # If include_children is True, we override the apply parameter so we can find child targets
                     # The apply parameter will then be used on the children
-                    target = cls._load(load_spec, ldr, apply=include_children or apply)
+                    target = cls._load(
+                        load_spec,
+                        ldr,
+                        apply=include_children or apply,
+                        plugin_scope=plugin_scope,
+                    )
                 except Exception as e:
                     get_target_logger(load_spec).error("Failed to load target with loader %s", ldr)
                     get_target_logger(load_spec).debug("", exc_info=e)
@@ -407,7 +439,7 @@ class Target:
 
                 if include_children:
                     try:
-                        yield from target.open_children(apply=apply)
+                        yield from target.open_children(apply=apply, plugin_scope=plugin_scope)
                     except Exception as e:
                         get_target_logger(load_spec).error("Failed to load child target from %s", target, exc_info=e)
 
@@ -449,12 +481,22 @@ class Target:
             raise TargetError(f"Failed to find any loader for targets: {paths}")
 
     @classmethod
-    def open_direct(cls, paths: list[str | Path], *, case_sensitive: bool = False) -> Self:
+    def open_direct(
+        cls,
+        paths: list[str | Path],
+        *,
+        case_sensitive: bool = False,
+        plugin_scope: plugin.PluginScope | None = None,
+    ) -> Self:
         """Create a minimal target with a virtual root filesystem with all ``paths`` mapped into it.
 
         This is useful when running plugins on individual files.
         """
-        return cls._load("direct", DirectLoader(paths, case_sensitive))
+        return cls._load(
+            "direct",
+            DirectLoader(paths, case_sensitive),
+            plugin_scope=plugin_scope,
+        )
 
     @property
     def is_direct(self) -> bool:
@@ -499,7 +541,13 @@ class Target:
                 )
                 self.log.debug("", exc_info=e)
 
-    def open_child(self, child: int | str | Path, *, apply: bool = True) -> Target:
+    def open_child(
+        self,
+        child: int | str | Path,
+        *,
+        apply: bool = True,
+        plugin_scope: plugin.PluginScope | None = None,
+    ) -> Target:
         """Open a child target.
 
         Allows opening a nested child target by path, index or child pattern.
@@ -507,12 +555,20 @@ class Target:
         Indexes are zero-based, so the first child is 0, the second is 1, etc.
         If the child is a pattern, such as ``4.2``, it will open the 2nd child of the 4th child target of this target.
 
+        The child inherits this target's :class:`~dissect.target.plugin.PluginScope` unless an
+        explicit ``plugin_scope`` is provided.
+
         Args:
             child: The location of a target within the current ``Target``, or a child pattern.
+            apply: Whether to apply the loaded child target.
+            plugin_scope: An optional scope to bind to the child. Defaults to this target's scope.
 
         Returns:
             An opened ``Target`` object of the child target.
         """
+        if plugin_scope is None:
+            plugin_scope = self.plugin_scope
+
         # Open child identified by its single digit index (from list_children), int or str
         # OR
         # Open sub-child (grandchild?) uing a sub-child pattern string such as "4.2":
@@ -523,7 +579,11 @@ class Target:
             for child_idx in map(int, str(child).split(".")):
                 for _, child in current_target.list_children():
                     if child_idx == 0:
-                        current_target = Target.open(current_target.fs.path(child.path), apply=apply)
+                        current_target = Target.open(
+                            current_target.fs.path(child.path),
+                            apply=apply,
+                            plugin_scope=plugin_scope,
+                        )
                         break
                     child_idx -= 1
                 else:
@@ -532,22 +592,36 @@ class Target:
             return current_target
 
         # Open child by path
-        return Target.open(self.fs.path(child), apply=apply)
+        return Target.open(self.fs.path(child), apply=apply, plugin_scope=plugin_scope)
 
-    def open_children(self, recursive: bool = False, *, apply: bool = True) -> Iterator[Target]:
+    def open_children(
+        self,
+        recursive: bool = False,
+        *,
+        apply: bool = True,
+        plugin_scope: plugin.PluginScope | None = None,
+    ) -> Iterator[Target]:
         """Open all the child targets on a ``Target``.
 
         Will open all discovered child targets if the current ``Target`` has them, such as VMs on a hypervisor.
 
+        Child targets inherit this target's :class:`~dissect.target.plugin.PluginScope` unless an
+        explicit ``plugin_scope`` is provided.
+
         Args:
             recursive: Whether to check the child ``Target`` for more ``Targets``.
+            apply: Whether to apply the loaded child targets.
+            plugin_scope: An optional scope to bind to the children. Defaults to this target's scope.
 
         Returns:
             An iterator of ``Targets``.
         """
+        if plugin_scope is None:
+            plugin_scope = self.plugin_scope
+
         for _, child in self.list_children():
             try:
-                target = self.open_child(child.path, apply=apply)
+                target = self.open_child(child.path, apply=apply, plugin_scope=plugin_scope)
             except TargetError:
                 self.log.exception("Failed to open child target %s", child)
                 continue
@@ -555,7 +629,7 @@ class Target:
             yield target
 
             if recursive:
-                yield from target.open_children(recursive=recursive, apply=apply)
+                yield from target.open_children(recursive=recursive, apply=apply, plugin_scope=plugin_scope)
 
     def list_children(self, recursive: bool = False) -> Iterator[tuple[str, ChildTargetRecord]]:
         """Lists all discovered child targets."""
@@ -596,12 +670,21 @@ class Target:
         raise TargetError("Target has no path and/or loader")
 
     @classmethod
-    def _load(cls, path: str | Path | None, ldr: loader.Loader, *, apply: bool = True) -> Self:
+    def _load(
+        cls,
+        path: str | Path | None,
+        ldr: loader.Loader,
+        *,
+        apply: bool = True,
+        plugin_scope: plugin.PluginScope | None = None,
+    ) -> Self:
         """Internal function that attemps to load a path using a given loader.
 
         Args:
             path: The path to the target.
             ldr: The loader to use for loading this target.
+            apply: Whether to apply the loader (resolve filesystems and OS).
+            plugin_scope: An optional :class:`~dissect.target.plugin.PluginScope` to bind.
 
         Raises:
             TargetError: If it failed to load a target.
@@ -609,7 +692,7 @@ class Target:
         Returns:
             A ``Target`` object with disks, volumes and/or filesystems mapped by the ``ldr`` from the given ``path``.
         """
-        target = cls(path)
+        target = cls(path, plugin_scope=plugin_scope)
 
         try:
             ldr.map(target)
@@ -766,6 +849,10 @@ class Target:
     def load_plugin(self, descriptor: plugin.PluginDescriptor | plugin.FunctionDescriptor) -> plugin.Plugin:
         """Load a plugin by descriptor.
 
+        When this target is bound to a :class:`~dissect.target.plugin.PluginScope`, the
+        descriptor is loaded through that scope so locked plugins are resolved from the exact
+        verified in-memory modules.
+
         Args:
             plugin_desc: The descriptor of the plugin to load.
 
@@ -775,7 +862,8 @@ class Target:
         Raises:
             PluginError: Raised when any exception occurs while trying to load the plugin.
         """
-        return self.add_plugin(plugin.load(descriptor))
+        load_descriptor = self.plugin_scope.load if self.plugin_scope is not None else plugin.load
+        return self.add_plugin(load_descriptor(descriptor))
 
     def _register_plugin_functions(self, plugin_inst: plugin.Plugin) -> None:
         """Internal function that registers all the exported functions from a given plugin.
@@ -802,18 +890,30 @@ class Target:
 
         If the function is not already registered, look for plugins that export the function and register them.
 
+        When this target is bound to a :class:`~dissect.target.plugin.PluginScope`, lookup is
+        restricted to that scope's registry. Passing a :class:`~dissect.target.plugin.FunctionDescriptor`
+        that belongs to a different scope raises :class:`PluginNotFoundError`, even if a function
+        with the same name is already cached on this target.
+
         Args:
-            function: Function name to look for.
+            function: Function name to look for, or a function descriptor.
 
         Returns:
             A tuple of the plugin and the corresponding function.
 
         Raises:
+            PluginNotFoundError: Raised when the function/descriptor is not available in this target's scope.
             UnsupportedPluginError: Raised when plugins were found, but they were incompatible
             PluginError: Raised when any other exception occurs while trying to load the plugin.
         """
         if isinstance(function, plugin.FunctionDescriptor):
             function_name = function.name
+
+            if self.plugin_scope is not None and not self.plugin_scope.contains_descriptor(function):
+                raise PluginNotFoundError(
+                    f"Can't find plugin with function `{function_name}`: the provided descriptor "
+                    f"(`{function.module}`) is not approved by the plugin scope bound to this target"
+                )
 
             if function_name not in self._functions:
                 try:
@@ -831,7 +931,8 @@ class Target:
                 causes = []
 
                 descriptor = None
-                for descriptor in plugin.lookup(function, self._os_plugin):
+                registry = self.plugin_scope.registry if self.plugin_scope is not None else None
+                for descriptor in plugin.lookup(function, self._os_plugin, registry=registry):
                     try:
                         self.load_plugin(descriptor)
                         self.log.trace("Found compatible plugin '%s' for function '%s'", descriptor.qualname, function)
